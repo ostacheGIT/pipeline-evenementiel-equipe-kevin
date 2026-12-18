@@ -52,6 +52,21 @@ def test_upload_without_file_is_400(client):
     assert client.post("/upload").status_code == 400
 
 
+def test_upload_empty_file_is_400_and_nothing_queued(client):
+    resp = upload(client, content=b"")
+    assert resp.status_code == 400
+    assert "error" in resp.get_json()
+    sqs = boto3.client("sqs")
+    url = sqs.get_queue_url(QueueName="jobs")["QueueUrl"]
+    assert "Messages" not in sqs.receive_message(QueueUrl=url)
+
+
+def test_upload_too_large_is_413_json(client):
+    resp = upload(client, content=b"x" * (10 * 1024 * 1024 + 1))
+    assert resp.status_code == 413
+    assert "error" in resp.get_json()
+
+
 def test_upload_writes_s3_dynamodb_and_sqs(client):
     job_id = upload(client).get_json()["job_id"]
     # S3 : le fichier est rangé sous <job_id>/<filename>
@@ -81,6 +96,29 @@ def test_metrics_exposes_counters(client):
     assert "uploads_total" in text
     assert "http_requests_total" in text
     assert "upload_bytes_bucket" in text
+
+
+def test_healthz_503_when_bucket_missing(client):
+    boto3.client("s3").delete_bucket(Bucket="uploads")
+    resp = client.get("/healthz")
+    assert resp.status_code == 503
+    assert resp.get_json()["status"] == "error"
+
+
+def test_upload_503_and_nothing_queued_when_s3_fails(client):
+    boto3.client("s3").delete_bucket(Bucket="uploads")
+    resp = upload(client)
+    assert resp.status_code == 503
+    sqs = boto3.client("sqs")
+    url = sqs.get_queue_url(QueueName="jobs")["QueueUrl"]
+    assert "Messages" not in sqs.receive_message(QueueUrl=url)  # pas de job orphelin pour le worker
+
+
+def test_status_route_label_is_the_template(client):
+    client.get("/status/abc")
+    text = client.get("/metrics").get_data(as_text=True)
+    assert 'route="/status/<job_id>"' in text
+    assert 'route="/status/abc"' not in text
 
 
 def test_read_secret_prefers_file(tmp_path, monkeypatch):

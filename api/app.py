@@ -5,12 +5,14 @@ Contrat : voir docs/CONTRAT.md (source de vérité partagée avec le worker).
 
 import json
 import os
+import threading
 import uuid
 from datetime import UTC, datetime
 from decimal import Decimal
 
 import boto3
 from botocore.config import Config
+from botocore.exceptions import BotoCoreError, ClientError
 from flask import Flask, Response, jsonify, request
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
 from werkzeug.utils import secure_filename
@@ -25,10 +27,13 @@ app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024  # 10 Mo max par fichier
 
 # --- Métriques Prometheus -----------------------------------------------------
-# TODO(api): déclarer les 3 métriques du contrat : un Counter `uploads_total`,
-#   un Counter `http_requests_total` avec les labels `route` et `code`,
-#   un Histogram `upload_bytes` (buckets adaptés à des fichiers de 100 o à 10 Mo).
-#   Doc : https://prometheus.github.io/client_python/instrumenting/
+UPLOADS = Counter("uploads_total", "Fichiers acceptés par POST /upload")
+HTTP_REQUESTS = Counter("http_requests_total", "Requêtes HTTP servies", ["route", "code"])
+UPLOAD_BYTES = Histogram(
+    "upload_bytes",
+    "Taille des fichiers déposés (octets)",
+    buckets=(100, 1_000, 10_000, 100_000, 1_000_000, 5_000_000, 10_000_000),
+)
 
 
 def read_secret(name, env_var):
@@ -40,17 +45,21 @@ def read_secret(name, env_var):
         return os.environ.get(env_var)
 
 
+_AWS_LOCK = threading.Lock()  # la session boto3 par défaut n'est pas thread-safe (gunicorn --threads 4)
+
+
 def aws(service, kind="client"):
     """Crée un client (ou une ressource) boto3 pointant vers Floci."""
     factory = boto3.client if kind == "client" else boto3.resource
-    return factory(
-        service,
-        endpoint_url=os.environ.get("AWS_ENDPOINT_URL"),
-        region_name=os.environ.get("AWS_DEFAULT_REGION", "us-east-1"),
-        aws_access_key_id=read_secret("aws_access_key_id", "AWS_ACCESS_KEY_ID"),
-        aws_secret_access_key=read_secret("aws_secret_access_key", "AWS_SECRET_ACCESS_KEY"),
-        config=Config(connect_timeout=2, read_timeout=5, retries={"max_attempts": 2}),
-    )
+    with _AWS_LOCK:
+        return factory(
+            service,
+            endpoint_url=os.environ.get("AWS_ENDPOINT_URL"),
+            region_name=os.environ.get("AWS_DEFAULT_REGION", "us-east-1"),
+            aws_access_key_id=read_secret("aws_access_key_id", "AWS_ACCESS_KEY_ID"),
+            aws_secret_access_key=read_secret("aws_secret_access_key", "AWS_SECRET_ACCESS_KEY"),
+            config=Config(connect_timeout=2, read_timeout=5, retries={"max_attempts": 2}),
+        )
 
 
 def to_json(item):
@@ -58,15 +67,27 @@ def to_json(item):
     return {k: int(v) if isinstance(v, Decimal) else v for k, v in item.items()}
 
 
-# TODO(api): compter chaque requête dans HTTP_REQUESTS avec un hook `@app.after_request`
-#   (route = request.url_rule.rule, ou "unknown" ; code = str(response.status_code)).
+@app.after_request
+def count_request(response):
+    # Le gabarit de route (/status/<job_id>) et non l'URL : sinon un label par job_id.
+    route = request.url_rule.rule if request.url_rule else "unknown"
+    HTTP_REQUESTS.labels(route=route, code=str(response.status_code)).inc()
+    return response
+
+
+@app.errorhandler(413)
+def too_large(_exc):
+    return jsonify(error="fichier trop volumineux (10 Mo max)"), 413
 
 
 @app.get("/healthz")
 def healthz():
-    # TODO(api): vérifier que Floci est joignable (ex. head_bucket sur le bucket) ;
-    #   200 {"status": "ok", "version": APP_VERSION} sinon 503 {"status": "error"}.
-    return jsonify(status="à implémenter", version=APP_VERSION), 501
+    try:
+        aws("s3").head_bucket(Bucket=BUCKET_NAME)
+    except (BotoCoreError, ClientError) as exc:
+        app.logger.warning("healthz: Floci injoignable ou bucket absent (%s)", exc)
+        return jsonify(status="error", version=APP_VERSION), 503
+    return jsonify(status="ok", version=APP_VERSION), 200
 
 
 @app.post("/upload")
@@ -75,26 +96,43 @@ def upload():
     if file is None or not file.filename:
         return jsonify(error="champ multipart 'file' manquant"), 400
     data = file.read()
+    if not data:
+        return jsonify(error="fichier vide"), 400
     job_id = str(uuid.uuid4())
     filename = secure_filename(file.filename) or "fichier"
     key = f"{job_id}/{filename}"
     now = datetime.now(UTC).isoformat()
 
-    # TODO(api): en respectant docs/CONTRAT.md, dans CET ORDRE :
-    #   1. déposer `data` dans S3 (put_object) sous la clé `key` ;
-    #   2. écrire l'item {job_id, status: "PENDING", filename, submitted_at} dans DynamoDB ;
-    #   3. publier le message JSON du contrat dans la queue SQS (get_queue_url puis send_message) ;
-    #   4. incrémenter UPLOADS, observer len(data) dans UPLOAD_BYTES ;
-    #   5. répondre 202 {"job_id": ...}.
-    #   Doc boto3 : https://boto3.amazonaws.com/v1/documentation/api/latest/reference/services/sqs.html
-    return jsonify(error="à implémenter"), 501
+    # Ordre imposé par le contrat : le message SQS part en dernier, quand le fichier et
+    # l'item PENDING existent déjà (le worker ne peut pas recevoir un job introuvable).
+    try:
+        aws("s3").put_object(Bucket=BUCKET_NAME, Key=key, Body=data)
+        aws("dynamodb", "resource").Table(TABLE_NAME).put_item(
+            Item={"job_id": job_id, "status": "PENDING", "filename": filename, "submitted_at": now}
+        )
+        sqs = aws("sqs")
+        queue_url = sqs.get_queue_url(QueueName=QUEUE_NAME)["QueueUrl"]
+        message = {"job_id": job_id, "bucket": BUCKET_NAME, "key": key, "filename": filename, "submitted_at": now}
+        sqs.send_message(QueueUrl=queue_url, MessageBody=json.dumps(message))
+    except (BotoCoreError, ClientError) as exc:
+        app.logger.error("upload %s: échec AWS (%s)", job_id, exc)
+        return jsonify(error="stockage indisponible, réessayez plus tard"), 503
+
+    UPLOADS.inc()
+    UPLOAD_BYTES.observe(len(data))
+    return jsonify(job_id=job_id), 202
 
 
 @app.get("/status/<job_id>")
 def status(job_id):
-    # TODO(api): lire l'item `job_id` dans DynamoDB (get_item) ;
-    #   404 {"error": ...} s'il n'existe pas, sinon 200 avec l'item (passé dans to_json).
-    return jsonify(error="à implémenter"), 501
+    try:
+        item = aws("dynamodb", "resource").Table(TABLE_NAME).get_item(Key={"job_id": job_id}).get("Item")
+    except (BotoCoreError, ClientError) as exc:
+        app.logger.error("status %s: échec AWS (%s)", job_id, exc)
+        return jsonify(error="stockage indisponible, réessayez plus tard"), 503
+    if item is None:
+        return jsonify(error=f"job {job_id} inconnu"), 404
+    return jsonify(to_json(item)), 200
 
 
 @app.get("/metrics")
