@@ -4,6 +4,7 @@
 FROM python:3.12.16-slim-trixie AS builder
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1
 RUN python -m venv /opt/venv
+WORKDIR /build
 COPY requirements.txt .
 RUN /opt/venv/bin/pip install --no-cache-dir -r requirements.txt
 
