@@ -62,19 +62,19 @@
 
 > Le secret est monté comme un fichier dans `/run/secrets/<nom>` (ex. `/run/secrets/aws_access_key_id`), sur un tmpfs en mémoire, jamais écrit sur le disque, et uniquement dans les services qui le déclarent (`secrets:` dans `stack.yml`). Une variable d'environnement apparaît en clair dans `docker inspect`, dans `/proc/<pid>/environ` et souvent dans les logs. Le secret est en plus chiffré dans le Raft du Swarm. Vérification : `docker exec <conteneur api> ls -l /run/secrets`.
 
-## 4. Rôle CI & Ops — @…
+## 4. Rôle CI & Ops — @ostacheGIT
 
 **Q1.** Pourquoi scanner l'image **avant** de la pousser sur GHCR, et pas après ?
 
-> …
+> Une image publiée sur GHCR est immédiatement consommable : `docker stack deploy`, un `pull` de `latest`, un coéquipie. Si on la scanne après coup, une image vulnérable est déjà distribuée et on ne peut plus garantir que personne ne l'a déployée. Dans `ci.yml`, le job `build` exporte l'image en **tarball** (artefact, sans registry), `scan` l'analyse avec Trivy (`severity: CRITICAL`, `ignore-unfixed: true`, `exit-code: 1`), et `push` ne tourne qu'après. Exemple réel (PR #22) : le scan a bloqué `api` et `worker` sur `linux-libc-dev` (CVE-2026-139281, CRITICAL), présent dans l'image complète `python:3.12.16-trixie` : rien n'est parti sur GHCR.
 
 **Q2.** Pourquoi la protection de `main` exige-t-elle le job `ci-ok` plutôt que directement `e2e` ? (Indice : que vaut un job *sauté* pour GitHub ?)
 
-> …
+> Pour GitHub, un check requis **sauté** (`skipped`) compte comme **réussi**. Si `e2e` était exigé et que `lint` échouait, `e2e` serait sauté… et la PR deviendrait mergeable. `ci-ok` tourne toujours (`if: always()`), lit le résultat de tous ses `needs` et échoue dès que l'un n'est pas `success`. Il autorise explicitement un seul cas : une PR qui ne touche que l'équipe ou la doc (`changes.outputs.code == 'false'`). C'est aussi un nom unique et stable, alors que les jobs en matrice s'appellent `build (api)`, `scan (worker)`…
 
 **Q3.** Pourquoi Prometheus utilise-t-il `tasks.api` en Swarm et pas `api` ?
 
-> …
+> En Swarm, le nom `api` résout vers l'**IP virtuelle** (VIP) du service, qui répartit les connexions entre les replicas : Prometheus verrait une seule cible et scraperait une replica au hasard à chaque fois, en mélangeant leurs compteurs. `tasks.api` renvoie **une IP par replica** (un enregistrement A par tâche) : avec `dns_sd_configs` (type A, port 8000), chaque replica devient une cible distincte, avec son propre label `instance`. En compose il n'y a pas de VIP : `api` renvoie déjà l'IP de chaque conteneur, d'où `names: ["api"]` dans `prometheus.yml`.
 
 **Q4.** Collez une capture (ou la requête PromQL) du panel Grafana le plus utile pendant `./scripts/load.sh`, et expliquez ce qu'il montre.
 
