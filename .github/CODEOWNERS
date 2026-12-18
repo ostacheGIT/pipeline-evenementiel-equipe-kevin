@@ -10,7 +10,7 @@
 /api/                    @evirat
 
 # Rôle 2 — Worker
-/worker/                 @LOGIN_WORKER
+/worker/                 @VongsavanhKevin
 
 # Rôle 3 — Plateforme
 /infra/                  @armaan-ro
