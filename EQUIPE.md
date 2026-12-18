@@ -10,7 +10,7 @@
 
 | Login GitHub | Rôle(s) | Prénom Nom |
 |---|---|---|
-| @LOGIN_API | API | <nom prénom> |
+| @evirat | API | Edric VIRAT |
 
 ### Rôle 2 — Worker
 
