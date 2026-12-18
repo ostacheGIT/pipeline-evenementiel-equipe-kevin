@@ -16,7 +16,7 @@
 
 | Login GitHub | Rôle(s) | Prénom Nom |
 |---|---|---|
-| @LOGIN_WORKER | Worker | <nom prénom> |
+| @VongsavanhKevin | Worker | Vongsavanh Kevin |
 
 ### Rôle 3 — Plateforme
 
