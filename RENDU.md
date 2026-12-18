@@ -44,23 +44,23 @@
 
 > …
 
-## 3. Rôle Plateforme — @…
+## 3. Rôle Plateforme — @armaan-ro
 
 **Q1.** Pourquoi le worker n'est-il **pas** sur le réseau `front` ? Quel risque concret cela évite-t-il ?
 
-> …
+> Le worker n'a besoin de parler qu'à Floci (S3, SQS, DynamoDB), qui est sur `back`, et n'expose aucun port aux utilisateurs. Le mettre sur `front` augmenterait la surface d'attaque : un conteneur compromis côté front (Grafana par exemple) pourrait joindre directement le worker et son port de métriques 9100. Seuls `api` et `prometheus` font le pont entre les deux réseaux (`docker inspect pipeline-worker-1` ne montre que `pipeline_back`).
 
 **Q2.** Named volume ou bind mount : lequel avez-vous utilisé pour quoi, et pourquoi ?
 
-> …
+> Named volumes (`floci-data`, `prometheus-data`, `grafana-data`) pour les **données** : gérés par Docker, ils survivent à `docker compose down` et ne dépendent pas de l'arborescence de l'hôte. Bind mounts en lecture seule (`:ro`) pour la **configuration versionnée** dans Git (`./infra/init`, `./observability/...`) : une modification est visible sans rebuild. En Swarm, ces bind mounts deviennent des `configs:` car le fichier n'existe pas forcément sur le nœud qui exécute la tâche.
 
 **Q3.** Pourquoi `docker stack deploy` a-t-il besoin d'une registry, alors que `docker compose` non ?
 
-> …
+> `docker compose` construit les images localement (`build:`) et les lance sur la même machine. `docker stack deploy` ignore `build:` : les tâches peuvent être planifiées sur n'importe quel nœud du Swarm, qui doit pouvoir **tirer** l'image. Il faut donc une registry accessible par tous les nœuds (`localhost:5000` dans le Codespace, GHCR sinon). `swarm-up.sh` fait `docker compose build` puis `docker compose push` avant le deploy.
 
 **Q4.** Les Docker secrets n'existent qu'en mode Swarm. Où se trouve le secret dans le conteneur, et en quoi est-ce mieux qu'une variable d'environnement ?
 
-> …
+> Le secret est monté comme un fichier dans `/run/secrets/<nom>` (ex. `/run/secrets/aws_access_key_id`), sur un tmpfs en mémoire, jamais écrit sur le disque, et uniquement dans les services qui le déclarent (`secrets:` dans `stack.yml`). Une variable d'environnement apparaît en clair dans `docker inspect`, dans `/proc/<pid>/environ` et souvent dans les logs. Le secret est en plus chiffré dans le Raft du Swarm. Vérification : `docker exec <conteneur api> ls -l /run/secrets`.
 
 ## 4. Rôle CI & Ops — @…
 
