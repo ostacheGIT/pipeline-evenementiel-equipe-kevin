@@ -22,7 +22,7 @@
 
 | Login GitHub | Rôle(s) | Prénom Nom |
 |---|---|---|
-| @LOGIN_INFRA | Plateforme | <nom prénom> |
+| @armaan-ro| Plateforme | ROHILLA Armaan |
 
 ### Rôle 4 — CI & Ops
 
